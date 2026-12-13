@@ -1,11 +1,12 @@
 [package]
-name = "pikko-relay"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+name = "plutos-relay"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.93"
 publish = false
 description = "A dumb, stateless relay: copies bytes between the two peers in a room"
+repository = "https://github.com/pikkoos/plutos-relay"
 
 [dependencies]
 futures-util = "~0.3"
@@ -13,11 +14,11 @@ tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "ti
 tokio-tungstenite = "~0.28"
 
 [lib]
-name = "pikko_relay"
+name = "plutos_relay"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pikko-relay"
+name = "plutos-relay"
 path = "src/main.rs"
 
 [dev-dependencies]
