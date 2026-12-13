@@ -1,0 +1,24 @@
+[package]
+name = "pikko-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "A dumb, stateless relay: copies bytes between the two peers in a room"
+
+[dependencies]
+futures-util = "~0.3"
+tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+tokio-tungstenite = "~0.28"
+
+[lib]
+name = "pikko_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pikko-relay"
+path = "src/main.rs"
+
+[dev-dependencies]
+tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
