@@ -1,6 +1,6 @@
 # plutos-relay
 
-The relay behind **control from your phone** in [Plutos OS](https://github.com/pikkoos/pikko-os).
+The relay behind **control from your phone** in [Plutos OS](https://github.com/plutos-operating-system/plutos-os).
 A computer running Plutos and a paired phone both connect *out* to the relay,
 so phone control works from anywhere: home PCs behind a router and cloud
 computers alike, with no open ports.

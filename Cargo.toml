@@ -6,7 +6,7 @@ license = "Apache-2.0"
 rust-version = "1.93"
 publish = false
 description = "A dumb, stateless relay: copies bytes between the two peers in a room"
-repository = "https://github.com/pikkoos/plutos-relay"
+repository = "https://github.com/plutos-operating-system/plutos-relay"
 
 [dependencies]
 futures-util = "~0.3"
