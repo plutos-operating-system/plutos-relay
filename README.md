@@ -9,7 +9,7 @@ Rooms are named by a random 128-bit id (32 lowercase hex characters). It copies
 binary WebSocket messages between exactly two peers in a room and stores
 nothing: no disk, no database, no account.
 
-**Not deployed.** Running it anywhere is a separate decision.
+**Not deployed yet.** The Plutos project will run one free public relay; anyone can also run their own and point Plutos at it (Settings, phone control: the relay address).
 
 ## What it sees
 
@@ -34,6 +34,22 @@ Docker:
 
 `scripts/image-test.sh` builds the image and checks that it answers `/healthz`,
 runs as a normal user and writes nothing to disk.
+
+## Deploy
+
+`deploy/` runs the relay behind [Caddy](https://caddyserver.com/), which gets
+and renews the TLS certificate, so phones and computers connect with `wss://`.
+On a small Linux server with Docker, a public name pointing at it, and ports
+80 and 443 open:
+
+    git clone https://github.com/plutos-operating-system/plutos-relay
+    cd plutos-relay/deploy
+    RELAY_HOST=relay.example.org docker compose up -d --build
+    curl https://relay.example.org/healthz    # ok
+
+The containers run read-only, with no extra privileges, and neither the relay
+nor the proxy writes an access log. One small server (1–2 cores, 2 GB) is
+plenty: the relay holds only open connections and copies bytes.
 
 ## Behaviour
 

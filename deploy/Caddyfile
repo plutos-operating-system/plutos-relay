@@ -1,0 +1,13 @@
+# TLS for the relay. No access log on purpose: the relay keeps no record of
+# who connects, and neither does the proxy in front of it.
+{$RELAY_HOST} {
+	encode
+	header -Server
+	@relay path /r/* /healthz
+	handle @relay {
+		reverse_proxy relay:8080
+	}
+	handle {
+		respond "plutos-relay" 404
+	}
+}

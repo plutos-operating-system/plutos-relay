@@ -1,0 +1,41 @@
+# The public relay: plutos-relay behind Caddy, which gets and renews the TLS
+# certificate for RELAY_HOST and turns wss:// into the relay's plain ws.
+#
+#   cd deploy && RELAY_HOST=relay.example.org docker compose up -d --build
+#
+# RELAY_HOST's DNS A/AAAA record must point at this server before the first
+# start, and ports 80 and 443 must be open (80 is only for the certificate).
+services:
+  relay:
+    build: ..
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PLUTOS_RELAY_BIND: "0.0.0.0:8080"
+    expose: ["8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [relay]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["80:80", "443:443"]
+    environment:
+      RELAY_HOST: ${RELAY_HOST:?set RELAY_HOST to the relay's public name}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}
