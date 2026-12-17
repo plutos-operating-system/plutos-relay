@@ -39,7 +39,7 @@ impl Token {
         let ok = match platform {
             Platform::Apns => {
                 (64..=200).contains(&token.len())
-                    && token.len() % 2 == 0
+                    && token.len().is_multiple_of(2)
                     && token.bytes().all(|b| b.is_ascii_hexdigit())
             }
             Platform::Fcm => {
