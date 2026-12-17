@@ -65,6 +65,10 @@ pub struct Config {
     pub read_timeout: Duration,
     /// Most connections at once; more are closed at once.
     pub max_connections: usize,
+    /// How long one connection may live. After that it finishes the request
+    /// in hand and closes, so a client that never reads its replies can't
+    /// keep a slot.
+    pub max_connection_age: Duration,
     /// Where log lines go.
     pub log: Log,
 }
@@ -79,6 +83,7 @@ impl Default for Config {
             send_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(5),
             max_connections: 1024,
+            max_connection_age: Duration::from_secs(60),
             log: Arc::new(|line| eprintln!("{line}")),
         }
     }

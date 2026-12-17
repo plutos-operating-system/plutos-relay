@@ -279,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn apns_tokens_have_one_form() {
+        // Apple reads the hex in either case; the limits must too.
+        let upper = APNS.to_uppercase();
+        let t = Token::new(Platform::Apns, &upper).unwrap();
+        assert_eq!(t.expose(), APNS);
+        assert_eq!(t, Token::new(Platform::Apns, APNS).unwrap());
+        let r = parse(body("1", "apns", &upper, "question", "60").as_bytes(), 600).unwrap();
+        assert_eq!(r.token.expose(), APNS);
+        // FCM tokens are case-sensitive (base64url): kept exactly.
+        let fcm = format!("dTest-_:APA91b{}", "xY".repeat(70));
+        assert_eq!(Token::new(Platform::Fcm, &fcm).unwrap().expose(), fcm);
+    }
+
+    #[test]
     fn a_token_is_never_printed() {
         let t = Token::new(Platform::Apns, APNS).unwrap();
         assert!(!format!("{t:?}").contains(APNS));

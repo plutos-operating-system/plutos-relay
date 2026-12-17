@@ -456,16 +456,32 @@ async fn no_token_is_ever_logged() {
         senders,
     )
     .await;
-    let apns = "feedface".repeat(8);
-    let fcm = format!("CAFEBABEtoken:{}", "SECRETSECRET".repeat(10));
-    for o in [Outcome::Ok, Outcome::Gone, Outcome::Busy] {
+    // A fresh token per answer, so each answer really comes from the sender.
+    let apns_n = |i: u32| format!("feedface{i:056x}");
+    let fcm_n = |i: u32| format!("CAFEBABEtoken{i}:{}", "SECRETSECRET".repeat(10));
+    for (i, o) in [Outcome::Ok, Outcome::Gone, Outcome::Busy]
+        .into_iter()
+        .enumerate()
+    {
         f.apns.answer(o);
         f.fcm.answer(o);
-        post(a, &req("apns", &apns, 60)).await;
-        post(a, &req("fcm", &fcm, 60)).await;
+        let i = i as u32;
+        assert_eq!(
+            post(a, &req("apns", &apns_n(i), 60)).await,
+            result(o.as_str())
+        );
+        assert_eq!(
+            post(a, &req("fcm", &fcm_n(i), 60)).await,
+            result(o.as_str())
+        );
     }
+    assert_eq!(f.apns.sent().len(), 3);
+    assert_eq!(f.fcm.sent().len(), 3);
+    let (apns, fcm) = (apns_n(0), fcm_n(0));
     // Over the limit, slow, refused for other reasons, and tokens in the
     // wrong places.
+    assert_eq!(post(a, &req("apns", &apns, 60)).await, result("busy"));
+    assert_eq!(post(a, &req("fcm", &fcm, 60)).await, result("busy"));
     f.apns.delay(Duration::from_secs(5));
     post(a, &req("apns", &format!("{:064x}", 0xdead_beef_u64), 60)).await;
     post(a, &req("apns", &apns, 0)).await;
@@ -501,4 +517,79 @@ async fn no_token_is_ever_logged() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn changing_the_case_of_a_token_does_not_get_round_its_limit() {
+    let (f, senders) = fakes();
+    let a = start(Config::default(), senders).await;
+    for _ in 0..3 {
+        assert_eq!(post(a, &req("apns", APNS, 60)).await, result("ok"));
+    }
+    let upper = APNS.to_uppercase();
+    let mixed: String = APNS
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if i % 2 == 0 {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    assert_eq!(post(a, &req("apns", &upper, 60)).await, result("busy"));
+    assert_eq!(post(a, &req("apns", &mixed, 60)).await, result("busy"));
+    let sent = f.apns.sent();
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|s| s.token.expose() == APNS));
+}
+
+/// One healthz request on a new connection; its status, if any came back.
+async fn try_healthz(addr: SocketAddr) -> Option<u16> {
+    let mut s = TcpStream::connect(addr).await.ok()?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .await
+        .ok()?;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).get(9..12)?.parse().ok()
+}
+
+#[tokio::test]
+async fn a_client_that_never_reads_cannot_keep_its_slot() {
+    let a = start(
+        Config {
+            max_connections: 1,
+            max_connection_age: Duration::from_millis(500),
+            ..Config::default()
+        },
+        Senders::none(),
+    )
+    .await;
+    // It keeps sending requests on one connection and never reads a reply.
+    let mut hog = TcpStream::connect(a).await.unwrap();
+    let hogging = tokio::spawn(async move {
+        for _ in 0..200 {
+            let r = hog.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n");
+            if r.await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut served = false;
+    for _ in 0..40 {
+        if try_healthz(a).await == Some(200) {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    hogging.abort();
+    assert!(
+        served,
+        "the only slot was held by a client that never reads"
+    );
 }

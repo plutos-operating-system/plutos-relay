@@ -24,6 +24,10 @@ pub struct Limits {
     pub addr_burst: u32,
     /// …then one per this long.
     pub addr_every: Duration,
+    /// Per caller network (IPv4 /24, IPv6 /48): this many at once…
+    pub net_burst: u32,
+    /// …then one per this long.
+    pub net_every: Duration,
     /// Everyone together: this many at once…
     pub global_burst: u32,
     /// …then one per this long. Well below Apple's and Google's limits.
@@ -41,6 +45,8 @@ impl Default for Limits {
             token_per_day: 30,
             addr_burst: 60,
             addr_every: Duration::from_secs(1),
+            net_burst: 120,
+            net_every: Duration::from_millis(250),
             global_burst: 100,
             global_every: Duration::from_millis(50),
             max_tracked: 100_000,
@@ -174,6 +180,8 @@ mod tests {
             token_per_day: 1_000_000,
             addr_burst: 1000,
             addr_every: Duration::from_millis(1),
+            net_burst: 1000,
+            net_every: Duration::from_millis(1),
             global_burst: 1000,
             global_every: Duration::from_millis(1),
             max_tracked: 1000,
@@ -306,6 +314,94 @@ mod tests {
         }
         // The address limit was not spent by the refusals above.
         assert!(l.admit(A, "u", t0));
+    }
+
+    #[test]
+    fn a_flooded_token_table_still_lets_a_new_phone_through() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(
+            Limits {
+                max_tracked: 100,
+                token_burst: 1,
+                token_every: secs(60),
+                ..loose()
+            },
+            t0,
+        );
+        for i in 0..100 {
+            assert!(l.admit(A, &format!("flood{i}"), t0));
+        }
+        assert!(!l.admit(A, "new-phone", t0), "every tracked token is busy");
+        // A minute on, the flood's buckets are back at rest, though their
+        // day is not over: a new phone is let in all the same.
+        assert!(l.admit(A, "new-phone", t0 + secs(60)));
+        assert!(l.tokens.len() <= 100);
+    }
+
+    #[test]
+    fn the_default_tables_outlast_the_global_rate() {
+        let l = Limits::default();
+        // An entry is back at rest at most `burst × every` after its last
+        // push, and only entries not at rest can fill a table. Even at the
+        // global cap, they stay far below `max_tracked`.
+        let most = |every: Duration, burst: u32| {
+            let window = every * burst;
+            u128::from(l.global_burst) + window.as_nanos() / l.global_every.as_nanos()
+        };
+        for (what, n) in [
+            ("tokens", most(l.token_every, l.token_burst)),
+            ("addresses", most(l.addr_every, l.addr_burst)),
+            ("networks", most(l.net_every, l.net_burst)),
+        ] {
+            assert!(n * 2 < l.max_tracked as u128, "{what}: {n}");
+        }
+    }
+
+    #[test]
+    fn per_network_limit() {
+        let t0 = Instant::now();
+        let mut l = Limiter::new(
+            Limits {
+                net_burst: 3,
+                net_every: secs(60),
+                ..loose()
+            },
+            t0,
+        );
+        for (i, a) in ["192.0.2.1", "192.0.2.2", "192.0.2.3"].iter().enumerate() {
+            assert!(l.admit(a.parse().unwrap(), &format!("t{i}"), t0));
+        }
+        assert!(!l.admit("192.0.2.4".parse().unwrap(), "t3", t0), "same /24");
+        assert!(l.admit("198.51.100.1".parse().unwrap(), "t4", t0));
+        for (i, a) in ["2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:1:3::1"]
+            .iter()
+            .enumerate()
+        {
+            assert!(l.admit(a.parse().unwrap(), &format!("v{i}"), t0));
+        }
+        assert!(
+            !l.admit("2001:db8:1:4::1".parse().unwrap(), "v3", t0),
+            "same /48"
+        );
+        assert!(l.admit("2001:db8:2::1".parse().unwrap(), "v4", t0));
+    }
+
+    #[test]
+    fn a_handful_of_callers_cannot_use_up_the_global_cap() {
+        // Defaults. Twenty callers in twenty networks, each trying ten
+        // times a second for a minute with fresh tokens, then one more
+        // caller: it still gets through.
+        let t0 = Instant::now();
+        let mut l = Limiter::new(Limits::default(), t0);
+        let mut now = t0;
+        for step in 0..600 {
+            for i in 0..20u8 {
+                let from = IpAddr::V4(std::net::Ipv4Addr::new(10, i, 0, 1));
+                l.admit(from, &format!("{i}-{step}"), now);
+            }
+            now += Duration::from_millis(100);
+        }
+        assert!(l.admit(B, "someone-else", now));
     }
 
     #[test]
