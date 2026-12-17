@@ -61,6 +61,65 @@ plenty: the relay holds only open connections and copies bytes.
   512 KiB/s (burst 2 MiB) (1008), 100000 rooms, ping every 30 s and a drop
   after 60 s of silence, and a slow peer is dropped, never buffered.
 
+## Push service
+
+`push/` holds `plutos-push`, which tells a phone "Your computer has a
+question. Open Plutos to answer." while the Plutos app is closed. It is its
+own program, so a relay bug can't reach its push keys and one crashing
+doesn't stop the other. Design: pikko-os
+`docs/design/2026-12-17-phone-notifications-design.md`.
+
+**Not deployed, and it holds no keys yet:** for now every request answers
+`off`. The Apple and Firebase senders come next.
+
+    POST /push
+    {"v":1,"platform":"apns"|"fcm","token":"…","kind":"question","expires_in_secs":540}
+
+    200 {"result":"ok"}     handed to Apple or Firebase
+    200 {"result":"gone"}   the token is no longer valid: forget it
+    200 {"result":"busy"}   not sent now (a limit, or the push network said no for now)
+    200 {"result":"off"}    this service has no keys for that platform
+    400 {"error":"…"}       not-json, unknown-field, missing-field, bad-version,
+                            bad-platform, bad-kind, bad-token, bad-expiry,
+                            bad-body (the body could not be read in time)
+    413 {"error":"too-large"}  body over 1 KiB
+
+- **It builds the whole message.** The computer only picks `kind` (only
+  `question`) and how long it stays valid (capped at 600 s; Apple and
+  Firebase drop it after that). A push holds fixed key names for text the
+  app shows, one collapse id, and nothing about the question: no id, no
+  computer name, no count.
+- **It keeps nothing.** No token list, no disk. Tokens are never logged
+  (a test checks every path). Rate-limit counters live in memory, keyed by a
+  hash of the token, and a restart loses only them.
+- **Limits** (over any: `busy`): per token 3 at once, then 1 a minute, 30 a
+  day (an APNs token counts the same in any case); per caller address (IPv6
+  by /64) 60 a minute; per caller network (/24, IPv6 /48) 120 at once, then
+  4 a second; 200 a second for everyone together. Starving everyone takes
+  200 addresses in at least 50 networks. Unknown fields, kinds and bodies
+  over 1 KiB are refused. A connection lives at most a minute.
+- **A known gap:** a flood big enough to fill the token table can make the
+  service forget one token's day count. That phone is then held only by 3
+  at once, then 1 a minute, not 30 a day. Apple's own per-device limit
+  still applies, and the push carries only the fixed text.
+
+Run: `cargo run --release -p plutos-push -- --bind 127.0.0.1:8081`.
+Environment: `PLUTOS_PUSH_BIND`, and `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`
+behind a proxy that sets `X-Forwarded-For`, so each caller has its own limit.
+
+**Deploying with `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`:**
+- Keep the push port unpublished, so only the proxy reaches it.
+- Set no `trusted_proxies` in Caddy. Caddy then replaces any
+  `X-Forwarded-For` a caller sends instead of passing it on. Otherwise
+  anyone could name their own address and get a fresh limit with each
+  request.
+- Expect a rare 502: the service closes each connection after a minute,
+  and Caddy may send a request on a pooled connection just as it closes.
+  The computer retries once, 30 s later.
+
+`FakeSender` (in the library) records the exact request a real sender would
+make; the link service's tests run the push service with it.
+
 ## Used by
 
 `pikko-link`, the link service in pikko-os, runs this relay in its tests
