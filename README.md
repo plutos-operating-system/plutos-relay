@@ -98,16 +98,24 @@ doesn't stop the other. Design: pikko-os
   4 a second; 200 a second for everyone together. Starving everyone takes
   200 addresses in at least 50 networks. Unknown fields, kinds and bodies
   over 1 KiB are refused. A connection lives at most a minute.
+- **A known gap:** a flood big enough to fill the token table can make the
+  service forget one token's day count. That phone is then held only by 3
+  at once, then 1 a minute, not 30 a day. Apple's own per-device limit
+  still applies, and the push carries only the fixed text.
 
 Run: `cargo run --release -p plutos-push -- --bind 127.0.0.1:8081`.
 Environment: `PLUTOS_PUSH_BIND`, and `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`
 behind a proxy that sets `X-Forwarded-For`, so each caller has its own limit.
 
-**Deploying with `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`:** the push port must
-not be published (only the proxy reaches it), and the proxy must replace
-any `X-Forwarded-For` a caller sends rather than pass it on. Otherwise
-anyone can name their own address and get a fresh limit with each request.
-Caddy replaces it by default, as long as no `trusted_proxies` is set.
+**Deploying with `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`:**
+- Keep the push port unpublished, so only the proxy reaches it.
+- Set no `trusted_proxies` in Caddy. Caddy then replaces any
+  `X-Forwarded-For` a caller sends instead of passing it on. Otherwise
+  anyone could name their own address and get a fresh limit with each
+  request.
+- Expect a rare 502: the service closes each connection after a minute,
+  and Caddy may send a request on a pooled connection just as it closes.
+  The computer retries once, 30 s later.
 
 `FakeSender` (in the library) records the exact request a real sender would
 make; the link service's tests run the push service with it.

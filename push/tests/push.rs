@@ -593,3 +593,40 @@ async fn a_client_that_never_reads_cannot_keep_its_slot() {
         "the only slot was held by a client that never reads"
     );
 }
+
+#[tokio::test]
+async fn a_client_whose_buffers_are_full_is_cut_off_after_the_grace() {
+    // Grace is send_timeout + read_timeout: 400 ms here.
+    let a = start(
+        Config {
+            max_connections: 1,
+            max_connection_age: Duration::from_millis(300),
+            send_timeout: Duration::from_millis(200),
+            read_timeout: Duration::from_millis(200),
+            ..Config::default()
+        },
+        Senders::none(),
+    )
+    .await;
+    // A tiny receive window, never read: the service's replies back up
+    // until its writes block, so a graceful close can't finish by itself.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let hog = sock.connect(a).await.unwrap();
+    let (_unread, mut w) = hog.into_split();
+    let hogging = tokio::spawn(async move {
+        let chunk = "GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n".repeat(1000);
+        while w.write_all(chunk.as_bytes()).await.is_ok() {}
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut served = false;
+    for _ in 0..50 {
+        if try_healthz(a).await == Some(200) {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    hogging.abort();
+    assert!(served, "a client with full buffers kept the only slot");
+}
