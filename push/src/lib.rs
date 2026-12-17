@@ -107,21 +107,36 @@ pub async fn serve(
         tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else { continue };
+                let Ok((stream, peer)) = accepted else {
+                    // Out of file descriptors, say: don't spin.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
                 let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                 let st = state.clone();
                 tokio::spawn(async move {
-                    let read_timeout = st.config.read_timeout;
+                    let c = &st.config;
+                    let (read_timeout, age) = (c.read_timeout, c.max_connection_age);
+                    let grace = c.send_timeout + c.read_timeout;
                     let svc = service_fn(move |req| {
                         let st = st.clone();
                         async move { Ok::<_, Infallible>(route(&st, peer.ip(), req).await) }
                     });
-                    let _ = http1::Builder::new()
+                    let conn = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(read_timeout)
                         .max_buf_size(16 * 1024)
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .serve_connection(TokioIo::new(stream), svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = tokio::time::sleep(age) => {
+                            // Finish the request in hand, then close; a client
+                            // that never reads gets no longer than `grace`.
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(grace, conn.as_mut()).await;
+                        }
+                    }
                     drop(slot);
                 });
             }

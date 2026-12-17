@@ -5,6 +5,16 @@
 //! it needs no floating point and time is passed in. Tokens are kept only as
 //! a keyed 64-bit hash, never as text. Nothing is stored on disk: a restart
 //! loses only these counters.
+//!
+//! Per caller address and per caller network limits keep a few callers from
+//! using up the global cap: with the defaults, starving everyone takes 200
+//! addresses (IPv6: /64s) spread over at least 50 networks (/24s or /48s),
+//! each sending as fast as it is allowed.
+//!
+//! The tables are bounded. Only entries not yet back at rest can fill one,
+//! and at the global cap they stay far below the bound (a test checks the
+//! defaults). When a table is full anyway, entries at rest are dropped
+//! before anyone is refused; for tokens that forgets their day count.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -30,10 +40,10 @@ pub struct Limits {
     pub net_every: Duration,
     /// Everyone together: this many at once…
     pub global_burst: u32,
-    /// …then one per this long. Well below Apple's and Google's limits.
+    /// …then one per this long. Well below what Apple and Firebase accept.
     pub global_every: Duration,
-    /// Most tokens, and most addresses, tracked at once; a new one beyond
-    /// that is `busy` until old ones age out.
+    /// Most tokens, addresses and networks tracked at once (each). A new
+    /// one beyond that is `busy` unless an entry at rest can be dropped.
     pub max_tracked: usize,
 }
 
@@ -47,8 +57,8 @@ impl Default for Limits {
             addr_every: Duration::from_secs(1),
             net_burst: 120,
             net_every: Duration::from_millis(250),
-            global_burst: 100,
-            global_every: Duration::from_millis(50),
+            global_burst: 1000,
+            global_every: Duration::from_millis(5),
             max_tracked: 100_000,
         }
     }
@@ -66,6 +76,7 @@ pub(crate) struct Limiter {
     limits: Limits,
     global: Instant,
     addrs: HashMap<IpAddr, Instant>,
+    nets: HashMap<IpAddr, Instant>,
     tokens: HashMap<u64, TokenState>,
     keys: RandomState,
     last_sweep: Instant,
@@ -77,6 +88,7 @@ impl Limiter {
             limits,
             global: now,
             addrs: HashMap::new(),
+            nets: HashMap::new(),
             tokens: HashMap::new(),
             keys: RandomState::new(),
             last_sweep: now,
@@ -91,21 +103,35 @@ impl Limiter {
         let Some(global) = next(self.global, now, l.global_every, l.global_burst) else {
             return false;
         };
-        let addr = addr_key(addr);
-        let addr_next = match self.addrs.get(&addr) {
-            Some(&t) => t,
-            None if self.addrs.len() >= l.max_tracked => return false,
-            None => now,
+        let net = prefix(addr, 24, 48);
+        let Some(net_next) = bucket(&mut self.nets, net, now, l.max_tracked)
+            .and_then(|t| next(t, now, l.net_every, l.net_burst))
+        else {
+            return false;
         };
-        let Some(addr_next) = next(addr_next, now, l.addr_every, l.addr_burst) else {
+        let addr = prefix(addr, 32, 64);
+        let Some(addr_next) = bucket(&mut self.addrs, addr, now, l.max_tracked)
+            .and_then(|t| next(t, now, l.addr_every, l.addr_burst))
+        else {
             return false;
         };
         let key = self.keys.hash_one(token);
-        let (token_next, day_start, day_count) = match self.tokens.get(&key) {
-            Some(s) if now.saturating_duration_since(s.day_start) >= DAY => (s.next, now, 0),
-            Some(s) => (s.next, s.day_start, s.day_count),
-            None if self.tokens.len() >= l.max_tracked => return false,
-            None => (now, now, 0),
+        let known = self
+            .tokens
+            .get(&key)
+            .map(|s| (s.next, s.day_start, s.day_count));
+        let (token_next, day_start, day_count) = match known {
+            Some((t, start, _)) if now.saturating_duration_since(start) >= DAY => (t, now, 0),
+            Some(state) => state,
+            None => {
+                if self.tokens.len() >= l.max_tracked {
+                    self.tokens.retain(|_, s| s.next > now);
+                }
+                if self.tokens.len() >= l.max_tracked {
+                    return false;
+                }
+                (now, now, 0)
+            }
         };
         if day_count >= l.token_per_day {
             return false;
@@ -114,6 +140,7 @@ impl Limiter {
             return false;
         };
         self.global = global;
+        self.nets.insert(net, net_next);
         self.addrs.insert(addr, addr_next);
         self.tokens.insert(
             key,
@@ -133,9 +160,27 @@ impl Limiter {
         }
         self.last_sweep = now;
         self.addrs.retain(|_, next| *next > now);
+        self.nets.retain(|_, next| *next > now);
         self.tokens
             .retain(|_, s| s.next > now || now.saturating_duration_since(s.day_start) < DAY);
     }
+}
+
+/// `key`'s bucket in `table`, or a fresh one. `None` if the table is full
+/// even after dropping the entries at rest.
+fn bucket(
+    table: &mut HashMap<IpAddr, Instant>,
+    key: IpAddr,
+    now: Instant,
+    max: usize,
+) -> Option<Instant> {
+    if let Some(&t) = table.get(&key) {
+        return Some(t);
+    }
+    if table.len() >= max {
+        table.retain(|_, next| *next > now);
+    }
+    (table.len() < max).then_some(now)
 }
 
 /// One bucket step: `free` is when the bucket is next full ("theoretical
@@ -150,15 +195,22 @@ fn next(free: Instant, now: Instant, every: Duration, burst: u32) -> Option<Inst
     }
 }
 
-/// An IPv6 caller is counted by its /64, which one home or server holds.
-fn addr_key(addr: IpAddr) -> IpAddr {
-    match addr {
-        IpAddr::V4(_) => addr,
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+/// The first `v4` or `v6` bits of an address: a caller is counted by its
+/// address (IPv6: /64, which one home or server holds) and by its network
+/// (/24, /48). An IPv4-mapped IPv6 address counts as IPv4.
+fn prefix(addr: IpAddr, v4: u32, v6: u32) -> IpAddr {
+    let v6_addr = match addr {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX.checked_shl(32 - v4).unwrap_or(0);
+            return IpAddr::V4((u32::from(a) & mask).into());
+        }
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(m) => return prefix(IpAddr::V4(m), v4, v6),
+            None => a,
         },
-    }
+    };
+    let mask = u128::MAX.checked_shl(128 - v6).unwrap_or(0);
+    IpAddr::V6(Ipv6Addr::from(u128::from(v6_addr) & mask))
 }
 
 #[cfg(test)]
@@ -389,17 +441,17 @@ mod tests {
     #[test]
     fn a_handful_of_callers_cannot_use_up_the_global_cap() {
         // Defaults. Twenty callers in twenty networks, each trying ten
-        // times a second for a minute with fresh tokens, then one more
-        // caller: it still gets through.
+        // times a second for a minute with fresh tokens. Someone else,
+        // asking in the same instant as their last try, still gets through.
         let t0 = Instant::now();
         let mut l = Limiter::new(Limits::default(), t0);
         let mut now = t0;
         for step in 0..600 {
+            now += Duration::from_millis(100);
             for i in 0..20u8 {
                 let from = IpAddr::V4(std::net::Ipv4Addr::new(10, i, 0, 1));
                 l.admit(from, &format!("{i}-{step}"), now);
             }
-            now += Duration::from_millis(100);
         }
         assert!(l.admit(B, "someone-else", now));
     }

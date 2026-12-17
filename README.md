@@ -80,8 +80,9 @@ doesn't stop the other. Design: pikko-os
     200 {"result":"busy"}   not sent now (a limit, or the push network said no for now)
     200 {"result":"off"}    this service has no keys for that platform
     400 {"error":"…"}       not-json, unknown-field, missing-field, bad-version,
-                            bad-platform, bad-kind, bad-token, bad-expiry
-    413                     body over 1 KiB
+                            bad-platform, bad-kind, bad-token, bad-expiry,
+                            bad-body (the body could not be read in time)
+    413 {"error":"too-large"}  body over 1 KiB
 
 - **It builds the whole message.** The computer only picks `kind` (only
   `question`) and how long it stays valid (capped at 600 s; Apple and
@@ -92,12 +93,21 @@ doesn't stop the other. Design: pikko-os
   (a test checks every path). Rate-limit counters live in memory, keyed by a
   hash of the token, and a restart loses only them.
 - **Limits** (over any: `busy`): per token 3 at once, then 1 a minute, 30 a
-  day; per caller address (IPv6 by /64) 60 a minute; 20 a second for
-  everyone together. Unknown fields, kinds and bodies over 1 KiB are refused.
+  day (an APNs token counts the same in any case); per caller address (IPv6
+  by /64) 60 a minute; per caller network (/24, IPv6 /48) 120 at once, then
+  4 a second; 200 a second for everyone together. Starving everyone takes
+  200 addresses in at least 50 networks. Unknown fields, kinds and bodies
+  over 1 KiB are refused. A connection lives at most a minute.
 
 Run: `cargo run --release -p plutos-push -- --bind 127.0.0.1:8081`.
 Environment: `PLUTOS_PUSH_BIND`, and `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`
 behind a proxy that sets `X-Forwarded-For`, so each caller has its own limit.
+
+**Deploying with `PLUTOS_PUSH_TRUST_FORWARDED_FOR=1`:** the push port must
+not be published (only the proxy reaches it), and the proxy must replace
+any `X-Forwarded-For` a caller sends rather than pass it on. Otherwise
+anyone can name their own address and get a fresh limit with each request.
+Caddy replaces it by default, as long as no `trusted_proxies` is set.
 
 `FakeSender` (in the library) records the exact request a real sender would
 make; the link service's tests run the push service with it.

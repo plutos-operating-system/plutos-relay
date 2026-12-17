@@ -35,6 +35,10 @@ impl Token {
     /// A token that looks right for `platform`: APNs, 64 to 200 hex digits;
     /// FCM, 32 to 512 of `A-Z a-z 0-9 - _ :`. Anything else (a path, a
     /// header, a quote) is refused, so a token is safe in a URL or JSON.
+    ///
+    /// Each token has one form, so the limits can't be dodged by spelling
+    /// it differently: APNs hex is lowercased (Apple reads either case);
+    /// FCM tokens are case-sensitive and kept exactly.
     pub fn new(platform: Platform, token: &str) -> Option<Token> {
         let ok = match platform {
             Platform::Apns => {
@@ -49,7 +53,10 @@ impl Token {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
             }
         };
-        ok.then(|| Token(token.to_string()))
+        ok.then(|| match platform {
+            Platform::Apns => Token(token.to_ascii_lowercase()),
+            Platform::Fcm => Token(token.to_string()),
+        })
     }
 
     /// The token itself, for the one place that sends it.
