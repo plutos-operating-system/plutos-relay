@@ -26,9 +26,11 @@ async fn main() -> std::process::ExitCode {
             }
         }
     }
-    let mut c = Config::default();
-    // Behind the proxy, the caller's address is the last X-Forwarded-For entry.
-    c.trust_forwarded_for = std::env::var("PLUTOS_PUSH_TRUST_FORWARDED_FOR").as_deref() == Ok("1");
+    let c = Config {
+        // Behind the proxy, the caller's address is the last X-Forwarded-For entry.
+        trust_forwarded_for: std::env::var("PLUTOS_PUSH_TRUST_FORWARDED_FOR").as_deref() == Ok("1"),
+        ..Config::default()
+    };
     let senders = Senders::none();
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(l) => l,
