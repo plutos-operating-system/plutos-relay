@@ -8,6 +8,11 @@ publish = false
 description = "A dumb, stateless relay: copies bytes between the two peers in a room"
 repository = "https://github.com/plutos-operating-system/plutos-relay"
 
+# The push service (`push/`) is a second crate here; the relay stays the
+# default build, so `cargo build` and the relay image are unchanged.
+[workspace]
+members = ["push"]
+
 [dependencies]
 futures-util = "~0.3"
 tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }

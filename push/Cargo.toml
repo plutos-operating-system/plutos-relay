@@ -1,0 +1,28 @@
+[package]
+name = "plutos-push"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.93"
+publish = false
+description = "Sends a phone the fixed \"your computer has a question\" notification"
+repository = "https://github.com/plutos-operating-system/plutos-relay"
+
+[dependencies]
+bytes = "~1.12"
+http-body-util = "~0.1.5"
+hyper = { version = "~1.13", features = ["server", "http1"] }
+hyper-util = { version = "~0.1.22", features = ["tokio"] }
+serde_json = "~1.0.157"
+tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+
+[lib]
+name = "plutos_push"
+path = "src/lib.rs"
+
+[[bin]]
+name = "plutos-push"
+path = "src/main.rs"
+
+[dev-dependencies]
+tokio = { version = "~1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
