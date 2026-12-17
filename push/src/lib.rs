@@ -20,12 +20,25 @@ pub mod payload;
 mod request;
 mod sender;
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+use limits::Limiter;
 
 pub use limits::Limits;
 pub use request::{FIELDS, Platform, PushRequest, Refusal, Token, parse};
@@ -78,7 +91,145 @@ pub async fn serve(
     senders: Senders,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    let _ = (listener, config, senders);
-    shutdown.await;
-    unimplemented!("tests first")
+    let state = Arc::new(State {
+        limiter: Mutex::new(Limiter::new(config.limits.clone(), Instant::now())),
+        config,
+        senders,
+    });
+    let slots = Arc::new(Semaphore::new(state.config.max_connections));
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { continue };
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let read_timeout = st.config.read_timeout;
+                    let svc = service_fn(move |req| {
+                        let st = st.clone();
+                        async move { Ok::<_, Infallible>(route(&st, peer.ip(), req).await) }
+                    });
+                    let _ = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(read_timeout)
+                        .max_buf_size(16 * 1024)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                    drop(slot);
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+struct State {
+    config: Config,
+    senders: Senders,
+    limiter: Mutex<Limiter>,
+}
+
+type Answer = Response<Full<Bytes>>;
+
+async fn route(st: &State, peer: IpAddr, req: Request<Incoming>) -> Answer {
+    match (req.method(), req.uri().path()) {
+        (&Method::GET, "/healthz") => answer(StatusCode::OK, "text/plain", "ok".into()),
+        (&Method::POST, "/push") => push(st, peer, req).await,
+        (_, "/healthz" | "/push") => {
+            answer(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "".into())
+        }
+        _ => answer(StatusCode::NOT_FOUND, "text/plain", "".into()),
+    }
+}
+
+async fn push(st: &State, peer: IpAddr, req: Request<Incoming>) -> Answer {
+    let c = &st.config;
+    let declared = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > c.max_body_bytes as u64) {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too-large");
+    }
+    let addr = caller(c, peer, req.headers());
+    let body = Limited::new(req.into_body(), c.max_body_bytes).collect();
+    let body = match tokio::time::timeout(c.read_timeout, body).await {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too-large");
+        }
+        _ => return refuse(StatusCode::BAD_REQUEST, "bad-body"),
+    };
+    let r = match parse(&body, c.max_expiry_secs) {
+        Ok(r) => r,
+        Err(why) => return refuse(StatusCode::BAD_REQUEST, why.as_str()),
+    };
+    let platform = r.platform;
+    let Some(sender) = st.senders.get(platform) else {
+        return result(Outcome::Off);
+    };
+    let admitted = st.limiter.lock().unwrap_or_else(|e| e.into_inner()).admit(
+        addr,
+        r.token.expose(),
+        Instant::now(),
+    );
+    if !admitted {
+        return result(Outcome::Busy);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let n = Notification {
+        platform,
+        token: r.token,
+        expires_at_unix: now + u64::from(r.expires_in_secs),
+        ttl_secs: r.expires_in_secs,
+    };
+    match tokio::time::timeout(c.send_timeout, sender.send(&n)).await {
+        Ok(outcome) => result(outcome),
+        Err(_) => {
+            (c.log)(&format!(
+                "plutos-push: {} send timed out",
+                platform.as_str()
+            ));
+            result(Outcome::Busy)
+        }
+    }
+}
+
+/// The caller's address: the TCP peer, or behind a trusted proxy the last
+/// `X-Forwarded-For` entry (the one the proxy itself added).
+fn caller(c: &Config, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if !c.trust_forwarded_for {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
+fn result(o: Outcome) -> Answer {
+    let body = format!(r#"{{"result":"{}"}}"#, o.as_str());
+    answer(StatusCode::OK, "application/json", body.into())
+}
+
+fn refuse(status: StatusCode, why: &str) -> Answer {
+    let body = format!(r#"{{"error":"{why}"}}"#);
+    answer(status, "application/json", body.into())
+}
+
+fn answer(status: StatusCode, content_type: &'static str, body: Bytes) -> Answer {
+    let mut r = Response::new(Full::new(body));
+    *r.status_mut() = status;
+    r.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    r
 }

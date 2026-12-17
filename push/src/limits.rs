@@ -50,14 +50,12 @@ impl Default for Limits {
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[allow(dead_code)]
 struct TokenState {
     next: Instant,
     day_start: Instant,
     day_count: u32,
 }
 
-#[allow(dead_code)]
 pub(crate) struct Limiter {
     limits: Limits,
     global: Instant,
@@ -67,7 +65,6 @@ pub(crate) struct Limiter {
     last_sweep: Instant,
 }
 
-#[allow(dead_code)]
 impl Limiter {
     pub(crate) fn new(limits: Limits, now: Instant) -> Limiter {
         Limiter {
@@ -83,9 +80,78 @@ impl Limiter {
     /// True if one more push to `token` from `addr` at `now` fits every
     /// limit; it is then counted. A refused push counts against nothing.
     pub(crate) fn admit(&mut self, addr: IpAddr, token: &str, now: Instant) -> bool {
-        let _ = (addr, token, now, DAY, &self.keys, Ipv6Addr::LOCALHOST);
-        let _ = self.keys.hash_one(token);
-        unimplemented!("tests first")
+        self.sweep(now);
+        let l = &self.limits;
+        let Some(global) = next(self.global, now, l.global_every, l.global_burst) else {
+            return false;
+        };
+        let addr = addr_key(addr);
+        let addr_next = match self.addrs.get(&addr) {
+            Some(&t) => t,
+            None if self.addrs.len() >= l.max_tracked => return false,
+            None => now,
+        };
+        let Some(addr_next) = next(addr_next, now, l.addr_every, l.addr_burst) else {
+            return false;
+        };
+        let key = self.keys.hash_one(token);
+        let (token_next, day_start, day_count) = match self.tokens.get(&key) {
+            Some(s) if now.saturating_duration_since(s.day_start) >= DAY => (s.next, now, 0),
+            Some(s) => (s.next, s.day_start, s.day_count),
+            None if self.tokens.len() >= l.max_tracked => return false,
+            None => (now, now, 0),
+        };
+        if day_count >= l.token_per_day {
+            return false;
+        }
+        let Some(token_next) = next(token_next, now, l.token_every, l.token_burst) else {
+            return false;
+        };
+        self.global = global;
+        self.addrs.insert(addr, addr_next);
+        self.tokens.insert(
+            key,
+            TokenState {
+                next: token_next,
+                day_start,
+                day_count: day_count + 1,
+            },
+        );
+        true
+    }
+
+    /// At most once a minute, forgets callers and tokens back at rest.
+    fn sweep(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_sweep) < Duration::from_secs(60) {
+            return;
+        }
+        self.last_sweep = now;
+        self.addrs.retain(|_, next| *next > now);
+        self.tokens
+            .retain(|_, s| s.next > now || now.saturating_duration_since(s.day_start) < DAY);
+    }
+}
+
+/// One bucket step: `free` is when the bucket is next full ("theoretical
+/// arrival time"). One more fits if that is at most `burst - 1` steps
+/// ahead; the answer is the new `free`.
+fn next(free: Instant, now: Instant, every: Duration, burst: u32) -> Option<Instant> {
+    let free = free.max(now);
+    if free.saturating_duration_since(now) <= every * burst.saturating_sub(1) {
+        Some(free + every)
+    } else {
+        None
+    }
+}
+
+/// An IPv6 caller is counted by its /64, which one home or server holds.
+fn addr_key(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V4(_) => addr,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
+        },
     }
 }
 

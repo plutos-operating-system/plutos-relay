@@ -67,7 +67,6 @@ impl Senders {
         Senders::default()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn get(&self, platform: Platform) -> Option<&Arc<dyn Sender>> {
         match platform {
             Platform::Apns => self.apns.as_ref(),
@@ -123,8 +122,29 @@ impl FakeSender {
 
 impl Sender for FakeSender {
     fn send<'a>(&'a self, n: &'a Notification) -> SendFuture<'a> {
-        let _ = (n, self.platform, payload::APNS_TOPIC);
-        unimplemented!("tests first")
+        let (headers, body) = match self.platform {
+            Platform::Apns => (
+                payload::apns_headers(payload::APNS_TOPIC, n.expires_at_unix)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+                payload::APNS_BODY.to_vec(),
+            ),
+            Platform::Fcm => (Vec::new(), payload::fcm_body(&n.token, n.ttl_secs)),
+        };
+        lock(&self.sent).push(Sent {
+            token: n.token.clone(),
+            headers,
+            body,
+        });
+        let delay = *lock(&self.delay);
+        let answer = *lock(&self.answer);
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            answer
+        })
     }
 }
 

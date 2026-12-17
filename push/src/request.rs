@@ -115,8 +115,39 @@ pub const FIELDS: [&str; 5] = ["v", "platform", "token", "kind", "expires_in_sec
 
 /// Checks a request body. An expiry above `max_expiry_secs` is lowered to it.
 pub fn parse(body: &[u8], max_expiry_secs: u32) -> Result<PushRequest, Refusal> {
-    let _ = (body, max_expiry_secs);
-    unimplemented!("tests first")
+    let Ok(serde_json::Value::Object(m)) = serde_json::from_slice(body) else {
+        return Err(Refusal::NotJson);
+    };
+    if m.keys().any(|k| !FIELDS.contains(&k.as_str())) {
+        return Err(Refusal::UnknownField);
+    }
+    let [v, platform, token, kind, secs] = FIELDS.map(|f| m.get(f));
+    let (Some(v), Some(platform), Some(token), Some(kind), Some(secs)) =
+        (v, platform, token, kind, secs)
+    else {
+        return Err(Refusal::MissingField);
+    };
+    if v.as_u64() != Some(1) {
+        return Err(Refusal::Version);
+    }
+    let platform = match platform.as_str() {
+        Some("apns") => Platform::Apns,
+        Some("fcm") => Platform::Fcm,
+        _ => return Err(Refusal::Platform),
+    };
+    if kind.as_str() != Some("question") {
+        return Err(Refusal::Kind);
+    }
+    let token = token
+        .as_str()
+        .and_then(|t| Token::new(platform, t))
+        .ok_or(Refusal::Token)?;
+    let secs = secs.as_u64().filter(|&s| s > 0).ok_or(Refusal::Expiry)?;
+    Ok(PushRequest {
+        platform,
+        token,
+        expires_in_secs: secs.min(u64::from(max_expiry_secs)) as u32,
+    })
 }
 
 #[cfg(test)]
