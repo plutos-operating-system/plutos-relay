@@ -220,7 +220,7 @@ async fn the_signing_token_is_reused_then_refreshed() {
     assert_eq!(auth[0], auth[1], "young token reused");
     assert_ne!(auth[1], auth[2], "old token replaced");
     let (first, second) = (check_jwt(auth[0], &public), check_jwt(auth[2], &public));
-    assert!(second >= first + 1, "iat {first} then {second}");
+    assert!(second > first, "iat {first} then {second}");
 }
 
 #[test]

@@ -8,8 +8,6 @@
 //! the next push sign a new token. Log lines hold the status and Apple's
 //! reason word, never a token.
 
-#![allow(dead_code, unused_imports)] // tests first: the client is not written yet
-
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -128,8 +126,65 @@ pub struct ApnsSender {
 impl ApnsSender {
     /// Checks the settings and the key; connects on the first push.
     pub fn new(c: ApnsConfig, log: Log) -> Result<ApnsSender, ApnsError> {
-        let _ = (c, log);
-        Err(ApnsError::Key)
+        if !is_apple_id(&c.key_id) {
+            return Err(ApnsError::KeyId);
+        }
+        if !is_apple_id(&c.team_id) {
+            return Err(ApnsError::TeamId);
+        }
+        if !is_bundle_id(&c.topic) {
+            return Err(ApnsError::Topic);
+        }
+        let base = c.base.trim_end_matches('/').to_string();
+        if !is_base(&base) {
+            return Err(ApnsError::Base);
+        }
+        let rng = SystemRandom::new();
+        let der =
+            PrivatePkcs8KeyDer::from_pem_slice(c.key_pem.as_bytes()).map_err(|_| ApnsError::Key)?;
+        let key = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            der.secret_pkcs8_der(),
+            &rng,
+        )
+        .map_err(|_| ApnsError::Key)?;
+
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        // The crate builds rustls with ring only. Its provider is marked
+        // deprecated for lacking post-quantum key exchange, which Apple's
+        // service doesn't offer either.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ApnsError::Tls)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // HTTP/2 only: Apple's service speaks nothing else, and over plain
+        // http:// (tests) that means prior knowledge.
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http2()
+            .build();
+        let client = Client::builder(TokioExecutor::new())
+            .http2_only(true)
+            .build(connector);
+
+        Ok(ApnsSender {
+            key,
+            key_id: c.key_id,
+            team_id: c.team_id,
+            topic: c.topic,
+            base,
+            refresh_every: c.refresh_every,
+            rng,
+            jwt: Mutex::new(None),
+            client,
+            log,
+        })
     }
 
     /// The signing token to use now: the cached one while it is younger
@@ -228,4 +283,27 @@ fn word(reason: Option<&str>) -> &str {
         Some(_) => "(unreadable reason)",
         None => "(no reason)",
     }
+}
+
+/// Apple's key and team ids: 10 ASCII letters and digits.
+fn is_apple_id(s: &str) -> bool {
+    s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A bundle id: dot-separated parts of ASCII letters, digits and hyphens.
+fn is_bundle_id(s: &str) -> bool {
+    (1..=155).contains(&s.len())
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// An `https://` or `http://` address with a host and no path.
+fn is_base(s: &str) -> bool {
+    let Ok(uri) = s.parse::<hyper::Uri>() else {
+        return false;
+    };
+    matches!(uri.scheme_str(), Some("https" | "http"))
+        && uri.authority().is_some()
+        && matches!(uri.path(), "" | "/")
+        && uri.query().is_none()
 }
